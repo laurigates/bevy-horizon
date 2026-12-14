@@ -68,7 +68,7 @@ pub mod npad_style {
 ///
 /// A single Joy-Con held sideways is mapped by where its buttons sit sideways (left Joy-Con:
 /// the arrow buttons; right Joy-Con: A, B, X, Y turned a quarter), and its SL and SR become the
-/// shoulder buttons.
+/// shoulder buttons. A right Joy-Con's stick click is `LeftThumb`, matching its stick.
 pub fn gamepad_button(style_set: u32, bit: u64) -> Option<GamepadButton> {
     use GamepadButton as G;
     use npad_button as nb;
@@ -89,6 +89,8 @@ pub fn gamepad_button(style_set: u32, bit: u64) -> Option<GamepadButton> {
             nb::X => return Some(G::East),
             nb::B => return Some(G::West),
             nb::Y => return Some(G::North),
+            // Its only stick is read as the left stick (see `gamepad_sticks`).
+            nb::STICK_R => return Some(G::LeftThumb),
             nb::RIGHT_SL => return Some(G::LeftTrigger),
             nb::RIGHT_SR => return Some(G::RightTrigger),
             _ => {}
@@ -115,6 +117,35 @@ pub fn gamepad_button(style_set: u32, bit: u64) -> Option<GamepadButton> {
     })
 }
 
+/// The Bevy button events (button, value) for a controller going from `prev_buttons` read under
+/// `prev_style` to `buttons` read under `style_set`.
+///
+/// When the style changed, every previously held button is released under the style it was
+/// pressed with, and every currently held one is pressed anew under the new style, so a button
+/// never stays held under a mapping the controller no longer has.
+pub fn button_changes(
+    prev_style: u32,
+    prev_buttons: u64,
+    style_set: u32,
+    buttons: u64,
+) -> Vec<(GamepadButton, f32)> {
+    let bits = |mask: u64| (0..64).map(|n| 1u64 << n).filter(move |bit| mask & bit != 0);
+    if prev_style != style_set {
+        let releases = bits(prev_buttons)
+            .filter_map(|bit| gamepad_button(prev_style, bit))
+            .map(|button| (button, 0.0));
+        let presses =
+            bits(buttons).filter_map(|bit| gamepad_button(style_set, bit)).map(|button| (button, 1.0));
+        return releases.chain(presses).collect();
+    }
+    bits(buttons ^ prev_buttons)
+        .filter_map(|bit| {
+            let value = if buttons & bit != 0 { 1.0 } else { 0.0 };
+            gamepad_button(style_set, bit).map(|button| (button, value))
+        })
+        .collect()
+}
+
 /// The controller's sticks as the gamepad's `[left, right]`, each `[x, y]`. A single right
 /// Joy-Con's only stick is its right one; it becomes the left stick, the one a player moves with.
 pub fn gamepad_sticks(style_set: u32, sticks: [[i32; 2]; 2]) -> [[i32; 2]; 2] {
@@ -129,7 +160,8 @@ pub fn gamepad_sticks(style_set: u32, sticks: [[i32; 2]; 2]) -> [[i32; 2]; 2] {
 pub struct RawPad {
     /// [`npad_button`] bits held down.
     pub buttons: u64,
-    /// Left then right stick, `[x, y]`, each -32767..=32767, with +y up.
+    /// Left then right stick as the controller reports them (a right Joy-Con's stick is the
+    /// right one), `[x, y]`, each -32767..=32767, with +y up.
     pub sticks: [[i32; 2]; 2],
     /// libnx's `HidNpadStyleTag` bits for the controller ([`npad_style`]): 0 when none is
     /// connected.
@@ -160,6 +192,8 @@ pub struct HorizonGamepadState {
 struct SlotState {
     connected: bool,
     last_buttons: u64,
+    /// The style `last_buttons` was mapped under.
+    buttons_style: u32,
     /// Left x, left y, right x, right y.
     last_axes: [f32; 4],
     last_style_set: u32,
@@ -328,13 +362,12 @@ fn poll_horizon_input(
         unsafe { hid_ffi::padUpdate(nx_pad) };
         let style_set = nx_pad.style_set;
         let buttons = nx_pad.buttons_cur;
-        let sticks = gamepad_sticks(
-            style_set,
-            [[nx_pad.sticks[0].x, nx_pad.sticks[0].y], [nx_pad.sticks[1].x, nx_pad.sticks[1].y]],
-        );
+        let raw_sticks =
+            [[nx_pad.sticks[0].x, nx_pad.sticks[0].y], [nx_pad.sticks[1].x, nx_pad.sticks[1].y]];
+        let sticks = gamepad_sticks(style_set, raw_sticks);
         if i == 0 {
             *RAW_PAD.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-                RawPad { buttons, sticks, style_set };
+                RawPad { buttons, sticks: raw_sticks, style_set };
         }
 
         let slot = &mut state.slots[i];
@@ -377,15 +410,15 @@ fn poll_horizon_input(
         let Some(gamepad) = state.players[i] else { continue };
         let slot = &mut state.slots[i];
 
-        let changed = buttons ^ slot.last_buttons;
-        for bit in (0..64).map(|n| 1u64 << n).filter(|bit| changed & bit != 0) {
-            let Some(button) = gamepad_button(style_set, bit) else { continue };
-            let value = if buttons & bit != 0 { 1.0 } else { 0.0 };
+        for (button, value) in
+            button_changes(slot.buttons_style, slot.last_buttons, style_set, buttons)
+        {
             let ev = RawGamepadButtonChangedEvent::new(gamepad, button, value);
             events.write(ev.into());
             button_events.write(ev);
         }
         slot.last_buttons = buttons;
+        slot.buttons_style = style_set;
 
         // Clamp and scale [-32768, 32767] -> [-1.0, 1.0].
         let axes = [
@@ -450,6 +483,35 @@ mod tests {
         assert_eq!(gamepad_sticks(npad_style::JOY_RIGHT, sticks), [[3, 4], [0, 0]]);
         assert_eq!(gamepad_sticks(npad_style::JOY_LEFT, sticks), sticks);
         assert_eq!(gamepad_sticks(npad_style::FULL_KEY, sticks), sticks);
+    }
+
+    #[test]
+    fn right_joycon_stick_click_follows_its_stick() {
+        assert_eq!(gamepad_button(npad_style::JOY_RIGHT, nb::STICK_R), Some(G::LeftThumb));
+        assert_eq!(gamepad_button(npad_style::JOY_LEFT, nb::STICK_L), Some(G::LeftThumb));
+        assert_eq!(gamepad_button(npad_style::JOY_DUAL, nb::STICK_R), Some(G::RightThumb));
+    }
+
+    #[test]
+    fn unchanged_style_reports_only_changed_bits() {
+        let s = npad_style::FULL_KEY;
+        assert_eq!(button_changes(s, nb::A, s, nb::A | nb::B), vec![(G::South, 1.0)]);
+        assert_eq!(button_changes(s, nb::A | nb::B, s, nb::B), vec![(G::East, 0.0)]);
+        assert_eq!(button_changes(s, nb::A, s, nb::A), vec![]);
+    }
+
+    #[test]
+    fn style_change_releases_under_the_old_mapping() {
+        // LEFT held as South on a left Joy-Con; the controller becomes a full one.
+        let changes =
+            button_changes(npad_style::JOY_LEFT, nb::LEFT, npad_style::FULL_KEY, nb::LEFT);
+        assert_eq!(changes, vec![(G::South, 0.0), (G::DPadLeft, 1.0)]);
+    }
+
+    #[test]
+    fn style_change_to_none_releases_everything() {
+        let changes = button_changes(npad_style::FULL_KEY, nb::A | nb::PLUS, 0, 0);
+        assert_eq!(changes, vec![(G::East, 0.0), (G::Start, 0.0)]);
     }
 
     #[test]
