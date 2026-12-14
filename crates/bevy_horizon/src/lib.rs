@@ -78,7 +78,10 @@ pub use compat::{
 pub use display::{HorizonDisplayMode, HorizonDisplayPlugin};
 #[cfg(feature = "fps_overlay")]
 pub use fps_overlay::{HorizonFpsOverlayPlugin, fps_chord_held};
-pub use input::{HorizonGamepadState, HorizonInputPlugin, RawPad, npad_button, raw_pad};
+pub use input::{
+    HorizonGamepadState, HorizonInputConfig, HorizonInputPlugin, MAX_PLAYERS, RawPad, gamepad_button,
+    gamepad_sticks, npad_button, npad_style, raw_pad,
+};
 pub use lifecycle::{HorizonLifecyclePlugin, register_release_hook};
 pub use logging::{flush_switch_logs, init_switch_logging};
 #[cfg(any(feature = "render", feature = "render_0_18"))]

@@ -8,6 +8,26 @@ use bevy_input::gamepad::{
 
 pub struct HorizonInputPlugin;
 
+/// Most players HID can track at once (`HidNpadIdType_No1`..`No8`); [`HorizonInputConfig`]
+/// clamps `max_players` to this.
+pub const MAX_PLAYERS: usize = 8;
+
+/// How many controllers the game reads, and how detached Joy-Cons are assigned. Insert it before
+/// `HorizonPlugin` to change the defaults; it is read once, on the first input poll.
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HorizonInputConfig {
+    /// Player slots HID offers, 1..=[`MAX_PLAYERS`]. Player 1 also reads the handheld Joy-Con.
+    pub max_players: u8,
+    /// Each detached Joy-Con is its own player, held sideways, instead of a pair being one.
+    pub single_joycons: bool,
+}
+
+impl Default for HorizonInputConfig {
+    fn default() -> Self {
+        Self { max_players: 4, single_joycons: false }
+    }
+}
+
 /// libnx's `HidNpadButton` bits (switch/services/hid.h) for the buttons in [`RawPad::buttons`].
 pub mod npad_button {
     pub const A: u64 = 1 << 0;
@@ -26,6 +46,110 @@ pub mod npad_button {
     pub const UP: u64 = 1 << 13;
     pub const RIGHT: u64 = 1 << 14;
     pub const DOWN: u64 = 1 << 15;
+    pub const LEFT_SL: u64 = 1 << 24;
+    pub const LEFT_SR: u64 = 1 << 25;
+    pub const RIGHT_SL: u64 = 1 << 26;
+    pub const RIGHT_SR: u64 = 1 << 27;
+}
+
+/// libnx's `HidNpadStyleTag` bits (switch/services/hid.h) for [`RawPad::style_set`].
+pub mod npad_style {
+    pub const FULL_KEY: u32 = 1 << 0;
+    pub const HANDHELD: u32 = 1 << 1;
+    pub const JOY_DUAL: u32 = 1 << 2;
+    pub const JOY_LEFT: u32 = 1 << 3;
+    pub const JOY_RIGHT: u32 = 1 << 4;
+    /// `HidNpadStyleSet_NpadStandard`: all five above.
+    pub const STANDARD: u32 = FULL_KEY | HANDHELD | JOY_DUAL | JOY_LEFT | JOY_RIGHT;
+}
+
+/// The Bevy button for one [`npad_button`] bit on a controller of style `style_set`, or `None`
+/// for a bit the gamepad does not report.
+///
+/// A single Joy-Con held sideways is mapped by where its buttons sit sideways (left Joy-Con:
+/// the arrow buttons; right Joy-Con: A, B, X, Y turned a quarter), and its SL and SR become the
+/// shoulder buttons. A right Joy-Con's stick click is `LeftThumb`, matching its stick.
+pub fn gamepad_button(style_set: u32, bit: u64) -> Option<GamepadButton> {
+    use GamepadButton as G;
+    use npad_button as nb;
+    if style_set == npad_style::JOY_LEFT {
+        match bit {
+            nb::LEFT => return Some(G::South),
+            nb::DOWN => return Some(G::East),
+            nb::UP => return Some(G::West),
+            nb::RIGHT => return Some(G::North),
+            nb::LEFT_SL => return Some(G::LeftTrigger),
+            nb::LEFT_SR => return Some(G::RightTrigger),
+            _ => {}
+        }
+    }
+    if style_set == npad_style::JOY_RIGHT {
+        match bit {
+            nb::A => return Some(G::South),
+            nb::X => return Some(G::East),
+            nb::B => return Some(G::West),
+            nb::Y => return Some(G::North),
+            // Its only stick is read as the left stick (see `gamepad_sticks`).
+            nb::STICK_R => return Some(G::LeftThumb),
+            nb::RIGHT_SL => return Some(G::LeftTrigger),
+            nb::RIGHT_SR => return Some(G::RightTrigger),
+            _ => {}
+        }
+    }
+    Some(match bit {
+        nb::A => G::East,  // Nintendo A is East
+        nb::B => G::South, // Nintendo B is South
+        nb::X => G::North, // Nintendo X is North
+        nb::Y => G::West,  // Nintendo Y is West
+        nb::L => G::LeftTrigger,
+        nb::R => G::RightTrigger,
+        nb::ZL => G::LeftTrigger2,
+        nb::ZR => G::RightTrigger2,
+        nb::PLUS => G::Start,
+        nb::MINUS => G::Select,
+        nb::UP => G::DPadUp,
+        nb::DOWN => G::DPadDown,
+        nb::LEFT => G::DPadLeft,
+        nb::RIGHT => G::DPadRight,
+        nb::STICK_L => G::LeftThumb,
+        nb::STICK_R => G::RightThumb,
+        _ => return None,
+    })
+}
+
+/// The Bevy button events (button, value) for a controller going from `prev_buttons` read under
+/// `prev_style` to `buttons` read under `style_set`.
+///
+/// When the style changed, every previously held button is released under the style it was
+/// pressed with, and every currently held one is pressed anew under the new style, so a button
+/// never stays held under a mapping the controller no longer has.
+pub fn button_changes(
+    prev_style: u32,
+    prev_buttons: u64,
+    style_set: u32,
+    buttons: u64,
+) -> Vec<(GamepadButton, f32)> {
+    let bits = |mask: u64| (0..64).map(|n| 1u64 << n).filter(move |bit| mask & bit != 0);
+    if prev_style != style_set {
+        let releases = bits(prev_buttons)
+            .filter_map(|bit| gamepad_button(prev_style, bit))
+            .map(|button| (button, 0.0));
+        let presses =
+            bits(buttons).filter_map(|bit| gamepad_button(style_set, bit)).map(|button| (button, 1.0));
+        return releases.chain(presses).collect();
+    }
+    bits(buttons ^ prev_buttons)
+        .filter_map(|bit| {
+            let value = if buttons & bit != 0 { 1.0 } else { 0.0 };
+            gamepad_button(style_set, bit).map(|button| (button, value))
+        })
+        .collect()
+}
+
+/// The controller's sticks as the gamepad's `[left, right]`, each `[x, y]`. A single right
+/// Joy-Con's only stick is its right one; it becomes the left stick, the one a player moves with.
+pub fn gamepad_sticks(style_set: u32, sticks: [[i32; 2]; 2]) -> [[i32; 2]; 2] {
+    if style_set == npad_style::JOY_RIGHT { [sticks[1], [0, 0]] } else { sticks }
 }
 
 /// Player 1's controller as libnx read it this frame, for a game with its own input layer
@@ -36,10 +160,11 @@ pub mod npad_button {
 pub struct RawPad {
     /// [`npad_button`] bits held down.
     pub buttons: u64,
-    /// Left then right stick, `[x, y]`, each -32767..=32767, with +y up.
+    /// Left then right stick as the controller reports them (a right Joy-Con's stick is the
+    /// right one), `[x, y]`, each -32767..=32767, with +y up.
     pub sticks: [[i32; 2]; 2],
-    /// libnx's `HidNpadStyleTag` bits for the controller: 0 when none is connected,
-    /// 0x1 Pro Controller, 0x2 handheld, 0x4 dual Joy-Con.
+    /// libnx's `HidNpadStyleTag` bits for the controller ([`npad_style`]): 0 when none is
+    /// connected.
     pub style_set: u32,
 }
 
@@ -53,31 +178,55 @@ pub fn raw_pad() -> RawPad {
 
 #[derive(Resource, Default)]
 pub struct HorizonGamepadState {
+    /// Player 1's gamepad, connected from startup.
     pub entity: Option<Entity>,
+    /// One gamepad per player slot; index 0 is [`Self::entity`]. Players 2 and up get theirs the
+    /// first time a controller is read in their slot.
+    pub players: [Option<Entity>; MAX_PLAYERS],
     #[cfg(target_os = "horizon")]
+    slots: [SlotState; MAX_PLAYERS],
+}
+
+#[cfg(target_os = "horizon")]
+#[derive(Default)]
+struct SlotState {
+    connected: bool,
     last_buttons: u64,
-    #[cfg(target_os = "horizon")]
-    last_left_x: f32,
-    #[cfg(target_os = "horizon")]
-    last_left_y: f32,
-    #[cfg(target_os = "horizon")]
-    last_right_x: f32,
-    #[cfg(target_os = "horizon")]
-    last_right_y: f32,
-    #[cfg(target_os = "horizon")]
+    /// The style `last_buttons` was mapped under.
+    buttons_style: u32,
+    /// Left x, left y, right x, right y.
+    last_axes: [f32; 4],
     last_style_set: u32,
-    #[cfg(target_os = "horizon")]
     seen_buttons: bool,
 }
 
 impl Plugin for HorizonInputPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<HorizonGamepadState>();
+        app.init_resource::<HorizonInputConfig>();
         app.add_systems(PreStartup, setup_horizon_gamepad);
         // Like bevy_gilrs: raw events written before InputSystems are in this frame's input.
         #[cfg(target_os = "horizon")]
         app.add_systems(PreUpdate, poll_horizon_input.before(bevy_input::InputSystems));
     }
+}
+
+fn connect(
+    entity: Entity,
+    player: usize,
+    events: &mut MessageWriter<RawGamepadEvent>,
+    conn_events: &mut MessageWriter<GamepadConnectionEvent>,
+) {
+    let event = GamepadConnectionEvent::new(
+        entity,
+        GamepadConnection::Connected {
+            name: format!("Nintendo Switch Controller {}", player + 1),
+            vendor_id: Some(0x057e),
+            product_id: Some(0x2009),
+        },
+    );
+    events.write(event.clone().into());
+    conn_events.write(event);
 }
 
 fn setup_horizon_gamepad(
@@ -88,17 +237,12 @@ fn setup_horizon_gamepad(
 ) {
     let entity = commands.spawn_empty().id();
     state.entity = Some(entity);
-
-    let event = GamepadConnectionEvent::new(
-        entity,
-        GamepadConnection::Connected {
-            name: "Nintendo Switch Controller".to_string(),
-            vendor_id: Some(0x057e),
-            product_id: Some(0x2009),
-        },
-    );
-    events.write(event.clone().into());
-    conn_events.write(event);
+    state.players[0] = Some(entity);
+    #[cfg(target_os = "horizon")]
+    {
+        state.slots[0].connected = true;
+    }
+    connect(entity, 0, &mut events, &mut conn_events);
 }
 
 #[cfg(target_os = "horizon")]
@@ -135,27 +279,7 @@ mod hid_ffi {
         assert!(core::mem::offset_of!(PadState, gc_triggers) == 48);
     };
 
-    unsafe extern "C" {
-        pub fn padConfigureInput(max_players: u32, style_set: u32);
-        pub fn padInitializeWithMask(state: *mut PadState, pad_mask: u64);
-        pub fn padUpdate(state: *mut PadState);
-    }
-
-    /// libnx `HidNpadStyleSet_NpadStandard` (switch/services/hid.h): Pro Controller, handheld,
-    /// dual Joy-Con, and a single left or right Joy-Con.
-    pub const NPAD_STYLE_SET_STANDARD: u32 = 0x1F;
-}
-
-#[cfg(target_os = "horizon")]
-fn poll_horizon_input(
-    mut state: ResMut<HorizonGamepadState>,
-    mut events: MessageWriter<RawGamepadEvent>,
-    mut button_events: MessageWriter<RawGamepadButtonChangedEvent>,
-    mut axis_events: MessageWriter<RawGamepadAxisChangedEvent>,
-) {
-    let Some(gamepad) = state.entity else { return };
-
-    static mut NX_PAD: hid_ffi::PadState = hid_ffi::PadState {
+    pub const EMPTY: PadState = PadState {
         id_mask: 0,
         active_id_mask: 0,
         read_handheld: false,
@@ -165,104 +289,236 @@ fn poll_horizon_input(
         _pad: 0,
         buttons_cur: 0,
         buttons_old: 0,
-        sticks: [hid_ffi::HidAnalogStickState { x: 0, y: 0 }; 2],
+        sticks: [HidAnalogStickState { x: 0, y: 0 }; 2],
         gc_triggers: [0; 2],
     };
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| unsafe {
+
+    unsafe extern "C" {
+        pub fn padConfigureInput(max_players: u32, style_set: u32);
+        pub fn padInitializeWithMask(state: *mut PadState, pad_mask: u64);
+        pub fn padUpdate(state: *mut PadState);
+        pub fn hidSetNpadJoyHoldType(hold_type: u32) -> u32;
+        pub fn hidSetNpadJoyAssignmentModeSingleByDefault(id: u32) -> u32;
+    }
+
+    /// libnx `HidNpadJoyHoldType_Horizontal`.
+    pub const JOY_HOLD_HORIZONTAL: u32 = 1;
+    /// libnx `HidNpadIdType_Handheld`, as a bit of `padInitializeWithMask`'s mask.
+    pub const HANDHELD_ID_BIT: u64 = 1 << 32;
+}
+
+#[cfg(target_os = "horizon")]
+fn configure_hid(config: &HorizonInputConfig, pads: &mut [hid_ffi::PadState]) {
+    let players = pads.len();
+    unsafe {
         // libnx's pad API needs this first: it runs hidInitializeNpad and tells HID which
-        // players and controller styles the app supports. Every libnx example that reads a pad
-        // calls it before padInitialize*.
-        hid_ffi::padConfigureInput(1, hid_ffi::NPAD_STYLE_SET_STANDARD);
-        // Player 1 (bit 0) and the handheld Joy-Con (bit 32), the same set as padInitializeDefault.
-        hid_ffi::padInitializeWithMask(std::ptr::addr_of_mut!(NX_PAD), (1u64 << 0) | (1u64 << 32));
-        tracing::info!("[Input] HID configured: 1 player, standard controllers; reading player 1 and handheld");
+        // players and controller styles the app supports.
+        hid_ffi::padConfigureInput(players as u32, npad_style::STANDARD);
+        if config.single_joycons {
+            let rc = hid_ffi::hidSetNpadJoyHoldType(hid_ffi::JOY_HOLD_HORIZONTAL);
+            if rc != 0 {
+                tracing::warn!("[Input] hidSetNpadJoyHoldType(Horizontal) failed: {rc:#x}");
+            }
+            for id in 0..players as u32 {
+                let rc = hid_ffi::hidSetNpadJoyAssignmentModeSingleByDefault(id);
+                if rc != 0 {
+                    tracing::warn!("[Input] single Joy-Con mode for player {} failed: {rc:#x}", id + 1);
+                }
+            }
+        }
+        for (i, pad) in pads.iter_mut().enumerate() {
+            // Player 1 also reads the handheld Joy-Con, like padInitializeDefault.
+            let mask = if i == 0 { 1u64 | hid_ffi::HANDHELD_ID_BIT } else { 1u64 << i };
+            hid_ffi::padInitializeWithMask(pad, mask);
+        }
+    }
+    tracing::info!(
+        "[Input] HID configured: {players} players, standard controllers, single Joy-Cons {}",
+        if config.single_joycons { "on (held sideways)" } else { "off" }
+    );
+}
+
+#[cfg(target_os = "horizon")]
+fn poll_horizon_input(
+    mut commands: Commands,
+    config: Res<HorizonInputConfig>,
+    mut state: ResMut<HorizonGamepadState>,
+    mut events: MessageWriter<RawGamepadEvent>,
+    mut conn_events: MessageWriter<GamepadConnectionEvent>,
+    mut button_events: MessageWriter<RawGamepadButtonChangedEvent>,
+    mut axis_events: MessageWriter<RawGamepadAxisChangedEvent>,
+) {
+    static mut NX_PADS: [hid_ffi::PadState; MAX_PLAYERS] = [hid_ffi::EMPTY; MAX_PLAYERS];
+    static PLAYERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    // SAFETY: only this system touches NX_PADS, and Bevy never runs it twice at once.
+    let all_pads = unsafe { &mut *std::ptr::addr_of_mut!(NX_PADS) };
+    let players = *PLAYERS.get_or_init(|| {
+        let players = usize::from(config.max_players).clamp(1, MAX_PLAYERS);
+        configure_hid(&config, &mut all_pads[..players]);
+        players
     });
 
-    unsafe {
-        hid_ffi::padUpdate(std::ptr::addr_of_mut!(NX_PAD));
-    }
+    for (i, nx_pad) in all_pads.iter_mut().take(players).enumerate() {
+        unsafe { hid_ffi::padUpdate(nx_pad) };
+        let style_set = nx_pad.style_set;
+        let buttons = nx_pad.buttons_cur;
+        let raw_sticks =
+            [[nx_pad.sticks[0].x, nx_pad.sticks[0].y], [nx_pad.sticks[1].x, nx_pad.sticks[1].y]];
+        let sticks = gamepad_sticks(style_set, raw_sticks);
+        if i == 0 {
+            *RAW_PAD.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                RawPad { buttons, sticks: raw_sticks, style_set };
+        }
 
-    let style_set = unsafe { NX_PAD.style_set };
-    if style_set != state.last_style_set {
-        tracing::info!(
-            "[Input] controller styles now {style_set:#x} (0 = none, 0x1 = Pro Controller, 0x2 = handheld, 0x4 = dual Joy-Con)"
-        );
-        state.last_style_set = style_set;
-    }
+        let slot = &mut state.slots[i];
+        if style_set != slot.last_style_set {
+            tracing::info!(
+                "[Input] player {} controller styles now {style_set:#x} (0 = none, 0x1 = Pro Controller, 0x2 = handheld, 0x4 = dual Joy-Con, 0x8 = left Joy-Con, 0x10 = right Joy-Con)",
+                i + 1
+            );
+            slot.last_style_set = style_set;
+        }
+        if buttons != 0 && !slot.seen_buttons {
+            tracing::info!("[Input] player {} first button press (buttons {buttons:#x})", i + 1);
+            slot.seen_buttons = true;
+        }
 
-    let buttons = unsafe { NX_PAD.buttons_cur };
-    if buttons != 0 && !state.seen_buttons {
-        tracing::info!("[Input] first button press read from HID (buttons {buttons:#x})");
-        state.seen_buttons = true;
-    }
-    let sticks = unsafe { NX_PAD.sticks };
-    *RAW_PAD.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = RawPad {
-        buttons,
-        sticks: [[sticks[0].x, sticks[0].y], [sticks[1].x, sticks[1].y]],
-        style_set,
-    };
-    let changed_buttons = buttons ^ state.last_buttons;
+        // Player 1 stays connected; the others come and go with their controller.
+        if i > 0 {
+            let present = style_set != 0;
+            if present && !state.slots[i].connected {
+                let entity = *state.players[i].get_or_insert_with(|| commands.spawn_empty().id());
+                connect(entity, i, &mut events, &mut conn_events);
+                state.slots[i] = SlotState {
+                    connected: true,
+                    last_style_set: style_set,
+                    seen_buttons: buttons != 0,
+                    ..SlotState::default()
+                };
+            } else if !present && state.slots[i].connected {
+                state.slots[i].connected = false;
+                if let Some(entity) = state.players[i] {
+                    let event = GamepadConnectionEvent::new(entity, GamepadConnection::Disconnected);
+                    events.write(event.clone().into());
+                    conn_events.write(event);
+                }
+            }
+            if !state.slots[i].connected {
+                continue;
+            }
+        }
+        let Some(gamepad) = state.players[i] else { continue };
+        let slot = &mut state.slots[i];
 
-    use npad_button as nb;
-    let button_mappings = [
-        (nb::A, GamepadButton::East),       // Nintendo A is East
-        (nb::B, GamepadButton::South),      // Nintendo B is South
-        (nb::X, GamepadButton::North),      // Nintendo X is North
-        (nb::Y, GamepadButton::West),       // Nintendo Y is West
-        (nb::L, GamepadButton::LeftTrigger),
-        (nb::R, GamepadButton::RightTrigger),
-        (nb::ZL, GamepadButton::LeftTrigger2),
-        (nb::ZR, GamepadButton::RightTrigger2),
-        (nb::PLUS, GamepadButton::Start),
-        (nb::MINUS, GamepadButton::Select),
-        (nb::UP, GamepadButton::DPadUp),
-        (nb::DOWN, GamepadButton::DPadDown),
-        (nb::LEFT, GamepadButton::DPadLeft),
-        (nb::RIGHT, GamepadButton::DPadRight),
-        (nb::STICK_L, GamepadButton::LeftThumb),
-        (nb::STICK_R, GamepadButton::RightThumb),
-    ];
-
-    for (mask, button) in button_mappings {
-        if changed_buttons & mask != 0 {
-            let pressed = (buttons & mask) != 0;
-            let value = if pressed { 1.0 } else { 0.0 };
+        for (button, value) in
+            button_changes(slot.buttons_style, slot.last_buttons, style_set, buttons)
+        {
             let ev = RawGamepadButtonChangedEvent::new(gamepad, button, value);
             events.write(ev.into());
             button_events.write(ev);
         }
-    }
-    state.last_buttons = buttons;
+        slot.last_buttons = buttons;
+        slot.buttons_style = style_set;
 
-    // Analog stick normalization: clamp and scale [-32768, 32767] -> [-1.0, 1.0]
-    let lx = (sticks[0].x as f32 / 32767.0).clamp(-1.0, 1.0);
-    let ly = (sticks[0].y as f32 / 32767.0).clamp(-1.0, 1.0);
-    let rx = (sticks[1].x as f32 / 32767.0).clamp(-1.0, 1.0);
-    let ry = (sticks[1].y as f32 / 32767.0).clamp(-1.0, 1.0);
+        // Clamp and scale [-32768, 32767] -> [-1.0, 1.0].
+        let axes = [
+            (GamepadAxis::LeftStickX, sticks[0][0]),
+            (GamepadAxis::LeftStickY, sticks[0][1]),
+            (GamepadAxis::RightStickX, sticks[1][0]),
+            (GamepadAxis::RightStickY, sticks[1][1]),
+        ];
+        for (n, (axis, raw)) in axes.into_iter().enumerate() {
+            let value = (raw as f32 / 32767.0).clamp(-1.0, 1.0);
+            if (value - slot.last_axes[n]).abs() > 0.01 {
+                let ev = RawGamepadAxisChangedEvent::new(gamepad, axis, value);
+                events.write(ev.into());
+                axis_events.write(ev);
+                slot.last_axes[n] = value;
+            }
+        }
+    }
+}
 
-    if (lx - state.last_left_x).abs() > 0.01 {
-        let ev = RawGamepadAxisChangedEvent::new(gamepad, GamepadAxis::LeftStickX, lx);
-        events.write(ev.into());
-        axis_events.write(ev);
-        state.last_left_x = lx;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use GamepadButton as G;
+    use npad_button as nb;
+
+    #[test]
+    fn full_controllers_keep_nintendo_positions() {
+        for style in [npad_style::FULL_KEY, npad_style::HANDHELD, npad_style::JOY_DUAL] {
+            assert_eq!(gamepad_button(style, nb::A), Some(G::East));
+            assert_eq!(gamepad_button(style, nb::B), Some(G::South));
+            assert_eq!(gamepad_button(style, nb::LEFT), Some(G::DPadLeft));
+            assert_eq!(gamepad_button(style, nb::LEFT_SL), None);
+        }
     }
-    if (ly - state.last_left_y).abs() > 0.01 {
-        let ev = RawGamepadAxisChangedEvent::new(gamepad, GamepadAxis::LeftStickY, ly);
-        events.write(ev.into());
-        axis_events.write(ev);
-        state.last_left_y = ly;
+
+    #[test]
+    fn sideways_left_joycon_arrows_are_face_buttons() {
+        let s = npad_style::JOY_LEFT;
+        assert_eq!(gamepad_button(s, nb::LEFT), Some(G::South));
+        assert_eq!(gamepad_button(s, nb::DOWN), Some(G::East));
+        assert_eq!(gamepad_button(s, nb::UP), Some(G::West));
+        assert_eq!(gamepad_button(s, nb::RIGHT), Some(G::North));
+        assert_eq!(gamepad_button(s, nb::LEFT_SL), Some(G::LeftTrigger));
+        assert_eq!(gamepad_button(s, nb::MINUS), Some(G::Select));
     }
-    if (rx - state.last_right_x).abs() > 0.01 {
-        let ev = RawGamepadAxisChangedEvent::new(gamepad, GamepadAxis::RightStickX, rx);
-        events.write(ev.into());
-        axis_events.write(ev);
-        state.last_right_x = rx;
+
+    #[test]
+    fn sideways_right_joycon_face_buttons_turn_a_quarter() {
+        let s = npad_style::JOY_RIGHT;
+        assert_eq!(gamepad_button(s, nb::A), Some(G::South));
+        assert_eq!(gamepad_button(s, nb::X), Some(G::East));
+        assert_eq!(gamepad_button(s, nb::B), Some(G::West));
+        assert_eq!(gamepad_button(s, nb::Y), Some(G::North));
+        assert_eq!(gamepad_button(s, nb::RIGHT_SR), Some(G::RightTrigger));
+        assert_eq!(gamepad_button(s, nb::PLUS), Some(G::Start));
     }
-    if (ry - state.last_right_y).abs() > 0.01 {
-        let ev = RawGamepadAxisChangedEvent::new(gamepad, GamepadAxis::RightStickY, ry);
-        events.write(ev.into());
-        axis_events.write(ev);
-        state.last_right_y = ry;
+
+    #[test]
+    fn right_joycon_stick_is_the_left_stick() {
+        let sticks = [[1, 2], [3, 4]];
+        assert_eq!(gamepad_sticks(npad_style::JOY_RIGHT, sticks), [[3, 4], [0, 0]]);
+        assert_eq!(gamepad_sticks(npad_style::JOY_LEFT, sticks), sticks);
+        assert_eq!(gamepad_sticks(npad_style::FULL_KEY, sticks), sticks);
+    }
+
+    #[test]
+    fn right_joycon_stick_click_follows_its_stick() {
+        assert_eq!(gamepad_button(npad_style::JOY_RIGHT, nb::STICK_R), Some(G::LeftThumb));
+        assert_eq!(gamepad_button(npad_style::JOY_LEFT, nb::STICK_L), Some(G::LeftThumb));
+        assert_eq!(gamepad_button(npad_style::JOY_DUAL, nb::STICK_R), Some(G::RightThumb));
+    }
+
+    #[test]
+    fn unchanged_style_reports_only_changed_bits() {
+        let s = npad_style::FULL_KEY;
+        assert_eq!(button_changes(s, nb::A, s, nb::A | nb::B), vec![(G::South, 1.0)]);
+        assert_eq!(button_changes(s, nb::A | nb::B, s, nb::B), vec![(G::East, 0.0)]);
+        assert_eq!(button_changes(s, nb::A, s, nb::A), vec![]);
+    }
+
+    #[test]
+    fn style_change_releases_under_the_old_mapping() {
+        // LEFT held as South on a left Joy-Con; the controller becomes a full one.
+        let changes =
+            button_changes(npad_style::JOY_LEFT, nb::LEFT, npad_style::FULL_KEY, nb::LEFT);
+        assert_eq!(changes, vec![(G::South, 0.0), (G::DPadLeft, 1.0)]);
+    }
+
+    #[test]
+    fn style_change_to_none_releases_everything() {
+        let changes = button_changes(npad_style::FULL_KEY, nb::A | nb::PLUS, 0, 0);
+        assert_eq!(changes, vec![(G::East, 0.0), (G::Start, 0.0)]);
+    }
+
+    #[test]
+    fn default_config_reads_four_players_with_joycon_pairs() {
+        assert_eq!(
+            HorizonInputConfig::default(),
+            HorizonInputConfig { max_players: 4, single_joycons: false }
+        );
     }
 }
